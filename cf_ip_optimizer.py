@@ -57,6 +57,7 @@ COLO_REGION = {
     "ANC": "美国", "HNL": "美国",
 }
 
+CF_HTTPS_PORTS = [443, 2053, 2083, 2087, 2096, 8443]  # CF 支持的 HTTPS 端口
 MAX_LATENCY_MS = 300      # 延迟上限
 MIN_SPEED_MBPS = 5.0      # 速度下限 MB/s
 SPEED_TEST_BYTES = 10 * 1024 * 1024   # 测速下载量 10MB
@@ -143,7 +144,8 @@ def speed_test(ip, port):
 
 def main():
     ap = argparse.ArgumentParser(description="Cloudflare IPv4 优选")
-    ap.add_argument("--port", type=int, default=443, help="端口（默认 443）")
+    ap.add_argument("--port", type=int, default=0,
+                    help="端口（默认 0=随机， 从 CF 支持的 HTTPS 端口里随机选）")
     ap.add_argument("--count", type=int, default=2000, help="候选 IP 抽样数量")
     ap.add_argument("--file", help="自定义 IP 列表文件（一行一个）")
     ap.add_argument("--out", default="result.txt", help="结果导出文件")
@@ -155,43 +157,47 @@ def main():
             candidates = [ln.strip() for ln in f if ln.strip()]
     else:
         candidates = gen_candidates(args.count)
-    print(f"候选 IP: {len(candidates)} 个，端口: {args.port}")
+    port_desc = args.port if args.port else f"随机 {CF_HTTPS_PORTS}"
+    print(f"候选 IP: {len(candidates)} 个，端口: {port_desc}")
+    cand_ports = {ip: (args.port or random.choice(CF_HTTPS_PORTS))
+                  for ip in candidates}
 
     # 第一轮：延迟筛选
     print("第一轮：延迟测试中...")
     passed = []
     with ThreadPoolExecutor(max_workers=args.threads) as pool:
-        futs = {pool.submit(tcp_latency, ip, args.port): ip
+        futs = {pool.submit(tcp_latency, ip, cand_ports[ip]): ip
                 for ip in candidates}
         for fut in as_completed(futs):
             lat = fut.result()
             if lat is not None and lat <= MAX_LATENCY_MS:
-                passed.append((futs[fut], lat))
+                ip = futs[fut]
+                passed.append((ip, cand_ports[ip], lat))
     passed.sort(key=lambda x: x[1])
     print(f"延迟 <= {MAX_LATENCY_MS}ms 的有 {len(passed)} 个")
 
     # 第二轮：地区 + 测速（只测延迟最低的前 200 个，节省时间）
     print("第二轮：地区判定 + 测速中...")
     results = []
-    for ip, lat in passed[:200]:
-        colo = get_colo(ip, args.port)
+    for ip, port, lat in passed[:200]:
+        colo = get_colo(ip, port)
         region = COLO_REGION.get(colo or "")
         if not region:
             continue
-        speed = speed_test(ip, args.port)
-        print(f"  {ip} 机房={colo} 地区={region} 延迟={lat:.0f}ms "
+        speed = speed_test(ip, port)
+        print(f"  {ip}:{port} 机房={colo} 地区={region} 延迟={lat:.0f}ms "
               f"速度={speed:.2f}MB/s")
         if speed >= MIN_SPEED_MBPS:
-            results.append((ip, region, lat, speed))
+            results.append((ip, port, region, lat, speed))
 
     # 按地区分组，组内按速度降序
     order = ["美国", "香港", "日本", "新加坡", "韩国"]
-    results.sort(key=lambda x: (order.index(x[1]), -x[3]))
+    results.sort(key=lambda x: (order.index(x[2]), -x[4]))
 
     print(f"\n优选完成，共 {len(results)} 个符合条件：")
     lines = []
-    for ip, region, lat, speed in results:
-        line = f"{ip}:{args.port}#{region}"
+    for ip, port, region, lat, speed in results:
+        line = f"{ip}:{port}#{region}"
         lines.append(line)
         print(f"  {line}  (延迟 {lat:.0f}ms, {speed:.2f}MB/s)")
 
